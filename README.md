@@ -19,6 +19,8 @@ Le correctif ajoute deux valeurs au réglage *Hot Corners > bottomRight* :
 | `inDock` | Horloge et icônes système dans le dock (utilisée ici) |
 | `withDock` | Horloge et icônes système à part, cachées et affichées avec le dock |
 
+Il corrige aussi le retour du dock derrière une fenêtre agrandie, surtout sur l'écran secondaire : Windows retire à cette barre son statut « toujours au premier plan », et le mod le lui rend tant que le dock est affiché.
+
 Le détail des changements est dans [mod/26h2-tray-in-dock.patch](mod/26h2-tray-in-dock.patch).
 
 ## Installation
@@ -63,7 +65,7 @@ Ils se changent dans Windhawk, dans l'onglet *Settings* du mod. Les plus utiles 
 
 - **Mises à jour :** n'installe pas celles que Windhawk propose pour ce mod, elles remplaceraient le correctif. Pour le remettre, relance `install.ps1`.
 - **Plusieurs écrans :** une fenêtre agrandie sur un écran cache le dock sur tous.
-- **Superpositions plein écran :** un programme qui affiche un calque transparent sur tout l'écran peut faire revenir le dock derrière les fenêtres.
+- **Vrai plein écran :** le dock ne revient pas devant un jeu ou une vidéo en plein écran (touche F11, par exemple), sauf si une autre fenêtre est active.
 - **Jeux avec anti-triche :** non testés. En cas de souci, ajoute le dossier du jeu aux exclusions de Windhawk.
 
 ## Désinstallation

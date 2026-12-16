@@ -266,25 +266,92 @@
  
  void RevealDock(bool reveal) {
      g_dockAwayTicks = 0;
-@@ -7533,12 +7701,15 @@
+@@ -7528,17 +7696,81 @@
+     }
+ }
+ 
++// ---- In front of the windows ----
++// Windows takes "always on top" away from the taskbar of a screen whose window
++// covers all of it, as a maximized one does in Hybrid, mostly on the screens
++// other than the main one. The dock then came back behind that window. So it's
++// put in front while it's shown under the pointer, and goes back behind the
++// window once it has slid away, as Windows had it: docks come back on every
++// screen at once, and it's not to show over a video on another one.
++
++bool FullScreenAppOn(HMONITOR monitor, RECT const& m);
++
++std::vector<HWND> g_raisedTaskbars;
++
++bool IsTopmost(HWND w) { return GetWindowLongPtr(w, GWL_EXSTYLE) & WS_EX_TOPMOST; }
++
++void RaiseTaskbarOn(RECT const& m) {
++    HMONITOR monitor = MonitorFromRect(&m, MONITOR_DEFAULTTONEAREST);
++    ForEachTaskbarWindow([&](HWND tb, bool) {
++        if (IsTopmost(tb) || MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST) != monitor ||
++            FullScreenAppOn(monitor, m)) {
++            return;
++        }
++        SetWindowPos(tb, HWND_TOPMOST, 0, 0, 0, 0,
++                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
++        if (std::find(g_raisedTaskbars.begin(), g_raisedTaskbars.end(), tb) ==
++            g_raisedTaskbars.end()) {
++            g_raisedTaskbars.push_back(tb);
++        }
++    });
++}
++
++void LowerRaisedTaskbars() {
++    for (HWND tb : std::exchange(g_raisedTaskbars, {})) {
++        if (!IsWindow(tb) || !IsTopmost(tb)) continue;
++        struct Search {
++            HMONITOR monitor;
++            HWND front;
++        } search{MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST), nullptr};
++        EnumWindows(  // from front to back
++            [](HWND w, LPARAM l) -> BOOL {
++                auto& search = *(Search*)l;
++                if (IsTopmost(w) || !IsAppWindow(w) ||
++                    MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != search.monitor) {
++                    return TRUE;
++                }
++                search.front = w;
++                return FALSE;
++            },
++            (LPARAM)&search);
++        if (search.front) {
++            SetWindowPos(tb, search.front, 0, 0, 0, 0,
++                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
++        }
++    }
++}
++
+ // ---- Polling ----
+ 
  void UpdateAutoHide(POINT p, RECT const& m, UINT dpi, bool held, bool fullscreen) {
++    if (!DockHides()) g_raisedTaskbars.clear();  // on top is where it belongs again
++    else if (DockFullyHidden()) LowerRaisedTaskbars();
      if (!DockHides() || g_taskViewOpen) return;
      LONG left = 0, right = 0;
 -    bool inSpan = DockSpanOn(m, left, right) && p.x >= left && p.x <= right;
 +    bool withTray = g_settings.tray == Show::WithDock;
 +    bool inSpan = DockSpanOn(m, left, right) && (withTray || (p.x >= left && p.x <= right));
      if (!g_dockRevealed) {
-         if (inSpan && p.y >= m.bottom - 3 && !fullscreen) RevealDock(true);
+-        if (inSpan && p.y >= m.bottom - 3 && !fullscreen) RevealDock(true);
++        if (inSpan && p.y >= m.bottom - 3 && !fullscreen) {
++            RaiseTaskbarOn(m);
++            RevealDock(true);
++        }
          return;
      }
 -    bool nearDock = inSpan && p.y >= m.bottom - StripHeight(dpi);
 +    int keep = StripHeight(dpi);
 +    if (withTray) keep = std::max(keep, MulDiv((int)std::ceil(TrayRowSpan()) + 8, dpi, 96));
 +    bool nearDock = inSpan && p.y >= m.bottom - keep;
++    if (nearDock) RaiseTaskbarOn(m);  // Windows can lower it again, or it's another screen's
      if (nearDock || g_pointerOver || held || IsFlyout(WindowFromPoint(p), true) ||
          IsFlyout(GetForegroundWindow(), false)) {
          g_dockAwayTicks = 0;
-@@ -10228,7 +10399,10 @@
+@@ -10228,7 +10460,10 @@
          // Laid out first: this runs as a frame starts, before XAML lays out
          // what's changed, so as an app opens or closes the buttons would be
          // measured where they were, and the dock drawn a frame out of step.
@@ -296,7 +363,7 @@
          Try([&] { MeasurePlate(p); }, L"MeasurePlate");
      }
      EnsureStartIcons();
-@@ -10390,7 +10564,9 @@
+@@ -10390,7 +10625,9 @@
          if (!panel || p.hideY == hideY) continue;
          SetTranslation(panel, 0, hideY);
          p.hideY = hideY;
@@ -306,7 +373,7 @@
  
      // ---- 5. Liquid Glass follows the plate ----
      FollowGlass();
-@@ -10419,6 +10595,7 @@
+@@ -10419,6 +10656,7 @@
      bool corner = false;        // set up for its hot corner
      bool cornerHidden = false;  // slid out of view
      int width = 0;              // in pixels, as last measured
@@ -314,7 +381,7 @@
      SIZE island{};              // its taskbar's content, in pixels: to match it to its window
      wux::FrameworkElement::SizeChanged_revoker sizeChanged;
  };
-@@ -10469,7 +10646,10 @@
+@@ -10469,7 +10707,10 @@
  }
  
  bool TrayShown() {
@@ -326,7 +393,7 @@
  }
  
  constexpr float kTrayPlateInsetX = 4;       // the background, in from the tray's items
-@@ -10538,8 +10718,24 @@
+@@ -10538,8 +10779,24 @@
      wuxh::ElementCompositionPreview::SetIsTranslationEnabled(el, false);
  }
  
@@ -351,7 +418,7 @@
      auto hitTest = wux::UIElement::IsHitTestVisibleProperty();
  
      // Hidden for good, it's given no width rather than collapsed: collapsed,
-@@ -10605,6 +10801,7 @@
+@@ -10605,6 +10862,7 @@
                      for (auto& t : *g_trayFrames) {
                          if (!el || t.element.get() != el) continue;
                          if (MeasureTrayFrame(el, t)) ScheduleOverWindows(false);  // the clip
@@ -359,7 +426,7 @@
                          return;
                      }
                  }, L"Tray size");
-@@ -11436,6 +11633,54 @@
+@@ -11436,6 +11694,54 @@
      }
  }
  
@@ -414,7 +481,7 @@
  void ShapeTraySurface(TrayDecor& t) {
      float w = t.surfaceRect.Width, h = t.surfaceRect.Height;
      if (!t.surface.root || w <= 0 || h <= 0) return;
-@@ -11476,7 +11721,7 @@
+@@ -11476,7 +11782,7 @@
      wf::Rect rect{left + insetX - kTrayLeftExtra, row.Y + insetY,
                    right - left - 2 * insetX + kTrayLeftExtra,
                    (float)grid.ActualHeight() - 2 * insetY};
@@ -423,7 +490,7 @@
          if (root.Visibility() != Visibility::Collapsed) root.Visibility(Visibility::Collapsed);
          return;
      }
-@@ -11763,6 +12008,7 @@
+@@ -11763,6 +12069,7 @@
              if (child.Name() == L"SystemTrayFrameGrid") {
                  FixTrayRow(child);
                  Try([&] { AddTrayDecor(child); }, L"Tray background");
@@ -431,7 +498,7 @@
                  Try([&] { EnsureTrayHitAreas(child, el); }, L"Tray hit areas");
              }
              return false;
-@@ -12178,6 +12424,7 @@
+@@ -12178,6 +12485,7 @@
              t.sizeChanged.revoke();
              auto el = t.element.get();
              if (el && t.corner) Try([&] { ResetTraySlide(el); });
@@ -439,7 +506,7 @@
          }
      }
      Try([] { RemoveTrayDecor(true); });
-@@ -13681,6 +13928,9 @@
+@@ -13681,6 +13989,9 @@
              want.push_back(rect);
          });
      }

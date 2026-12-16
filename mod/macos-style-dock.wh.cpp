@@ -7696,20 +7696,81 @@ void WatchTaskView(bool watch) {
     }
 }
 
+// ---- In front of the windows ----
+// Windows takes "always on top" away from the taskbar of a screen whose window
+// covers all of it, as a maximized one does in Hybrid, mostly on the screens
+// other than the main one. The dock then came back behind that window. So it's
+// put in front while it's shown under the pointer, and goes back behind the
+// window once it has slid away, as Windows had it: docks come back on every
+// screen at once, and it's not to show over a video on another one.
+
+bool FullScreenAppOn(HMONITOR monitor, RECT const& m);
+
+std::vector<HWND> g_raisedTaskbars;
+
+bool IsTopmost(HWND w) { return GetWindowLongPtr(w, GWL_EXSTYLE) & WS_EX_TOPMOST; }
+
+void RaiseTaskbarOn(RECT const& m) {
+    HMONITOR monitor = MonitorFromRect(&m, MONITOR_DEFAULTTONEAREST);
+    ForEachTaskbarWindow([&](HWND tb, bool) {
+        if (IsTopmost(tb) || MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST) != monitor ||
+            FullScreenAppOn(monitor, m)) {
+            return;
+        }
+        SetWindowPos(tb, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (std::find(g_raisedTaskbars.begin(), g_raisedTaskbars.end(), tb) ==
+            g_raisedTaskbars.end()) {
+            g_raisedTaskbars.push_back(tb);
+        }
+    });
+}
+
+void LowerRaisedTaskbars() {
+    for (HWND tb : std::exchange(g_raisedTaskbars, {})) {
+        if (!IsWindow(tb) || !IsTopmost(tb)) continue;
+        struct Search {
+            HMONITOR monitor;
+            HWND front;
+        } search{MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST), nullptr};
+        EnumWindows(  // from front to back
+            [](HWND w, LPARAM l) -> BOOL {
+                auto& search = *(Search*)l;
+                if (IsTopmost(w) || !IsAppWindow(w) ||
+                    MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != search.monitor) {
+                    return TRUE;
+                }
+                search.front = w;
+                return FALSE;
+            },
+            (LPARAM)&search);
+        if (search.front) {
+            SetWindowPos(tb, search.front, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+}
+
 // ---- Polling ----
 
 void UpdateAutoHide(POINT p, RECT const& m, UINT dpi, bool held, bool fullscreen) {
+    if (!DockHides()) g_raisedTaskbars.clear();  // on top is where it belongs again
+    else if (DockFullyHidden()) LowerRaisedTaskbars();
     if (!DockHides() || g_taskViewOpen) return;
     LONG left = 0, right = 0;
     bool withTray = g_settings.tray == Show::WithDock;
     bool inSpan = DockSpanOn(m, left, right) && (withTray || (p.x >= left && p.x <= right));
     if (!g_dockRevealed) {
-        if (inSpan && p.y >= m.bottom - 3 && !fullscreen) RevealDock(true);
+        if (inSpan && p.y >= m.bottom - 3 && !fullscreen) {
+            RaiseTaskbarOn(m);
+            RevealDock(true);
+        }
         return;
     }
     int keep = StripHeight(dpi);
     if (withTray) keep = std::max(keep, MulDiv((int)std::ceil(TrayRowSpan()) + 8, dpi, 96));
     bool nearDock = inSpan && p.y >= m.bottom - keep;
+    if (nearDock) RaiseTaskbarOn(m);  // Windows can lower it again, or it's another screen's
     if (nearDock || g_pointerOver || held || IsFlyout(WindowFromPoint(p), true) ||
         IsFlyout(GetForegroundWindow(), false)) {
         g_dockAwayTicks = 0;
