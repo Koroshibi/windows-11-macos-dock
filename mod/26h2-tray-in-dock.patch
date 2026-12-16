@@ -1,0 +1,451 @@
+--- a/macos-style-dock.wh.cpp
++++ b/macos-style-dock.wh.cpp
+@@ -1,6 +1,6 @@
+ // ==WindhawkMod==
+ // @id              macos-style-dock
+-// @name            MacOS Style Dock
++// @name            MacOS Style Dock (correctif local 26H2)
+ // @description     Turns the Windows 11 taskbar into a macOS-style dock with magnifying icons
+ // @version         1.2.7
+ // @author          Zach Vaughn
+@@ -15,6 +15,12 @@
+ // @license         GPL-3.0
+ // ==/WindhawkMod==
+ 
++// MODIFIED VERSION of "MacOS Style Dock" 1.2.7 by Zach Vaughn
++// (https://github.com/zachvdev/MacOS-Style-Dock), changed on 2026-12-16 by
++// Koroshibi for Windows 11 26H2. Not the official mod: please don't report its
++// problems to the original author. What changed is in
++// 26h2-tray-in-dock.patch. Same license as the original: GPL-3.0.
++
+ // ==WindhawkModReadme==
+ /*
+ # MacOS Style Dock
+@@ -955,6 +961,8 @@
+     - tray: System Tray
+     - hidden: Off and Hidden
+     - visible: Off and Visible
++    - withDock: Shown and Hidden With the Dock
++    - inDock: Inside the Dock
+   $name: Hot Corners
+ - menus:
+   - controlStart: true
+@@ -1118,7 +1126,7 @@
+ enum class Background { Light, Dark, System, Custom, None };
+ enum class Border { Mac, Standard, Custom, None };
+ enum class LeftCorner { TaskView, Start, Off };
+-enum class Show { HotCorner, Hidden, Visible };  // the system tray
++enum class Show { HotCorner, Hidden, Visible, WithDock, InDock };  // the system tray
+ enum class AutoHide { Hybrid, On, Off };
+ // Behind squircle icons' shapes.
+ enum class TileColor { AlwaysLight, PreferLight, Auto, PreferDark, AlwaysDark, Custom };
+@@ -1493,7 +1501,7 @@
+ 
+     s.leftCorner = (LeftCorner)ChoiceSetting(L"hotCorners.bottomLeft",
+                                              {L"taskView", L"start", L"off"}, 0);
+-    s.tray = (Show)ChoiceSetting(L"hotCorners.bottomRight", {L"tray", L"hidden", L"visible"}, 0);
++    s.tray = (Show)ChoiceSetting(L"hotCorners.bottomRight", {L"tray", L"hidden", L"visible", L"withDock", L"inDock"}, 0);
+ 
+     for (size_t i = 0; i < s.dockEdges.size(); i++) {
+         auto name = [&](PCWSTR suffix) {
+@@ -3474,6 +3482,19 @@
+ 
+     float hideY = 0;     // auto-hide's slide, applied to the panel
+ 
++    // The tray inside the dock (InDock). Since 26H2 it's laid out in the icons'
++    // row, but drawn where it is in the row, whatever the row's own place: a
++    // left margin or a transform on the row moves where it's clicked and not
++    // where it's drawn. So only the row's right margin (which moves the icons)
++    // and a transform on the tray itself are used (see FitDockTray).
++    float rowRight = 0;                          // added to the row's right margin
++    float rowWanted = -1e6f;                     // where the icons were to start
++    int rowTries = 0;
++    winrt::weak_ref<wux::FrameworkElement> trayFrame;
++    wuxm::TranslateTransform trayMove{nullptr};  // along with magnification and auto-hide
++    float trayWidth = 0;                         // 0 without a tray in the dock
++    float trayBaseX = 0, trayBaseY = 0;          // its move with nothing magnified
++
+     // The largest icons it has room for (see FITTING): 0 until it's measured at
+     // the size it's shown at. And where it was last measured.
+     float fitIcon = 0;
+@@ -6682,7 +6703,8 @@
+     }
+ 
+     std::vector<float> left(icons.size()), right(icons.size());
+-    ApplyRowRoom(p, p.trash ? g_size.trashSpace : 0);
++    if (p.trayWidth > 0) ApplyRowRoom(p, p.rowRight);
++    else ApplyRowRoom(p, p.trash ? g_size.trashSpace : 0);
+ 
+     // Dividers go after the icon at these places in the order, counted from 1:
+     // after Start, Task View and a leading File Explorer, with apps after them,
+@@ -6745,6 +6767,123 @@
+     }
+ }
+ 
++// ---- The tray inside the dock ----
++
++struct TrayExtent {
++    wux::FrameworkElement frame{nullptr};
++    float left = 0, width = 0, centerY = 0;  // its items, from the panel, as laid out
++};
++bool FindTrayExtent(wuxc::Panel const& panel, TrayExtent& extent);  // defined with the tray
++
++// Where layout puts `el`, from its tree's root, without any transforms: those
++// the dock sets only show up in TransformToVisual a frame later, so measuring
++// with it and correcting from that would overshoot further every time.
++wf::Point LayoutPosition(wux::UIElement const& el) {
++    wf::Point at{0, 0};
++    for (wux::DependencyObject o = el; o; o = wuxm::VisualTreeHelper::GetParent(o)) {
++        if (auto e = o.try_as<wux::UIElement>()) {
++            auto offset = e.ActualOffset();
++            at.X += offset.x;
++            at.Y += offset.y;
++        }
++    }
++    return at;
++}
++
++constexpr float kTrayEndPadding = 4;  // past its last item, which has room of its own
++
++// From the dock's end without the tray to where the tray's items start.
++float TrayLeadIn() { return g_size.gap / 2 + g_size.dividerSpace - g_size.padX; }
++
++// Puts the tray at the dock's end, wherever magnification, slides and
++// auto-hide have it.
++void PlaceDockTray(Plate& p) {
++    auto frame = p.trayFrame.get();
++    if (!p.trayMove || !frame || p.trayWidth <= 0) return;
++    auto root = frame.XamlRoot();
++    double scale = root ? root.RasterizationScale() : 1;
++    double x = p.trayBaseX + p.slideRight.applied + p.appliedExtra - p.appliedExtraLeft;
++    double y = p.trayBaseY + p.hideY;
++    x = std::round(x * scale) / scale;  // whole pixels keep its text sharp
++    y = std::round(y * scale) / scale;
++    if (std::fabs(p.trayMove.X() - x) > 0.01) p.trayMove.X(x);
++    if (std::fabs(p.trayMove.Y() - y) > 0.01) p.trayMove.Y(y);
++}
++
++void ReleaseDockTray(Plate& p) {
++    if (auto frame = p.trayFrame.get(); frame && p.trayMove) {
++        Try([&] { Release(frame, wux::UIElement::RenderTransformProperty()); });
++    }
++    p.trayMove = nullptr;
++    p.trayFrame = nullptr;
++    p.trayWidth = p.rowRight = 0;
++    p.rowWanted = -1e6f;
++}
++
++wuxm::TranslateTransform AddMove(wux::FrameworkElement const& el) {
++    Track(el, wux::UIElement::RenderTransformProperty());
++    wuxm::TranslateTransform move;
++    el.RenderTransform(move);
++    return move;
++}
++
++// Makes room for the tray after the icons, the two centered together. A right
++// margin R moves the icons left: by R / 2 where the row centers them, or by R
++// once Windows is keeping them clear of the tray. So R is worked out for the
++// first, then corrected from where layout puts them, a few times at most.
++void FitDockTray(Plate& p, wuxc::Panel const& panel) {
++    auto row = p.row.get();
++    std::vector<Icon> icons;
++    if (row) icons = GetIcons(row);
++    TrayExtent tray;
++    if (g_settings.tray != Show::InDock || g_unloading || icons.empty() ||
++        !FindTrayExtent(panel, tray)) {
++        if (p.trayMove) ReleaseDockTray(p);
++        return;
++    }
++    if (p.trayFrame.get() != tray.frame) {
++        ReleaseDockTray(p);
++        p.trayFrame = winrt::make_weak(tray.frame);
++        p.trayMove = AddMove(tray.frame);
++    }
++    // The clock's width can waver as it ticks; the dock doesn't follow that.
++    if (std::fabs(tray.width - p.trayWidth) > 2) p.trayWidth = tray.width;
++
++    constexpr float kMax = std::numeric_limits<float>::max();
++    float minLeft = kMax, maxRight = -kMax, widths = 0;
++    for (auto& icon : icons) {
++        minLeft = std::min(minLeft, icon.left);
++        maxRight = std::max(maxRight, icon.left + icon.width);
++        widths += icon.width;
++    }
++    float empty = std::max(0.0f, (widths / icons.size() - g_size.icon) / 2);
++    float dock = maxRight - minLeft + 2 * (g_size.padX - empty);  // as MeasurePlate has it
++    float lead = (p.trash ? g_size.trashSpace : 0) + TrayLeadIn();
++
++    float screen = (float)panel.ActualWidth();
++    float left = std::round((screen - (dock + lead + p.trayWidth + kTrayEndPadding)) / 2);
++    if (std::fabs(left - p.rowWanted) > 0.5f) {
++        p.rowWanted = left;
++        p.rowTries = 0;
++        p.rowRight = std::max(0.0f, screen - 2 * left - dock);
++    }
++    ApplyRowRoom(p, p.rowRight);
++    panel.UpdateLayout();
++    for (int i = 0; i < 4 && p.rowTries < 24; i++) {
++        float first = kMax;
++        for (auto& icon : GetIcons(row)) first = std::min(first, icon.left);
++        if (first == kMax) break;
++        float off = LayoutPosition(row).X - LayoutPosition(panel).X + first -
++                    (g_size.padX - empty) - left;  // right of where they should be
++        if (std::fabs(off) < 1) break;
++        p.rowTries++;
++        p.rowRight = std::max(0.0f, p.rowRight + off);
++        ApplyRowRoom(p, p.rowRight);
++        panel.UpdateLayout();
++        MarkPlatesDirty();
++    }
++}
++
+ // =============================================================================
+ // FITTING
+ // =============================================================================
+@@ -6828,6 +6967,22 @@
+     float gap = SizesFor(g_fullIcon).bottomGap;
+     bool trash = (bool)p.trash;
+     size_t items = icons.size() + (trash ? 1 : 0);
++    if (p.trayWidth > 0) {
++        // The tray's part of the dock's width, and the whole screen's there for it.
++        float rest = p.baseWidth - DockWidthFor(g_size, icons.size(), dividers, trash);
++        float fitted = kMinFitIcon;
++        for (float icon = g_fullIcon; icon >= kMinFitIcon; icon--) {
++            Sizes z = SizesFor(icon);
++            float spare = icon > g_size.icon ? kFitHysteresis : 0;
++            float whole = DockWidthFor(z, icons.size(), dividers, trash) + rest + GrowthRoom(z, items);
++            if (whole + spare <= screen - 2 * gap) {
++                fitted = icon;
++                break;
++            }
++        }
++        p.fitIcon = fitted;
++        return;
++    }
+     if (g_windowsRoom.screen != screen) g_windowsRoom = {screen, 0};
+     auto trayRoom = [&] {
+         return (g_settings.tray == Show::Hidden ? 0 : TrayRoomFor(root, true)) +
+@@ -6971,6 +7126,15 @@
+         UpdateTrashIcons();
+     }
+ 
++    TrayExtent tray;
++    if (p.trayWidth > 0 && FindTrayExtent(panel, tray)) {
++        if (!p.trash) layout.beforeDividers.push_back(layout.last);
++        p.trayBaseY = p.top + g_size.dockHeight / 2 - tray.centerY;
++        float start = p.baseLeft + p.baseWidth + TrayLeadIn();
++        p.trayBaseX = start - tray.left;
++        p.baseWidth = start + p.trayWidth + kTrayEndPadding - p.baseLeft;
++    }
++
+     // Whatever layout moved slides there (see Sliding), apps moving aside for
+     // one that's dragged too (but not that one: see FollowsPointer). As one
+     // goes (fewer icons, or the dock narrowing at the same icon size), after
+@@ -7054,6 +7218,7 @@
+         p.width = width;
+         ShapePlate(p);
+     }
++    PlaceDockTray(p);
+ }
+ 
+ // While the buttons are changing (apps opening and closing, the dock shrinking
+@@ -7147,6 +7312,7 @@
+         if (auto row = p.row.get().try_as<wux::FrameworkElement>()) {
+             Try([&] { Release(row, wux::FrameworkElement::MarginProperty()); });
+         }
++        ReleaseDockTray(p);
+         auto panel = p.panel.get();
+         if (!panel) continue;
+         if (p.hideY != 0) Try([&] { SetTranslation(panel, 0, 0); });
+@@ -7185,6 +7351,8 @@
+ }
+ bool DockHidden() { return DockHides() && !g_dockRevealed; }
+ bool DockFullyHidden() { return DockHidden() && g_dockShown <= 0; }
++double TrayRowSpan();
++void SlideTraysWithDock(float eased);
+ 
+ void RevealDock(bool reveal) {
+     g_dockAwayTicks = 0;
+@@ -7533,12 +7701,15 @@
+ void UpdateAutoHide(POINT p, RECT const& m, UINT dpi, bool held, bool fullscreen) {
+     if (!DockHides() || g_taskViewOpen) return;
+     LONG left = 0, right = 0;
+-    bool inSpan = DockSpanOn(m, left, right) && p.x >= left && p.x <= right;
++    bool withTray = g_settings.tray == Show::WithDock;
++    bool inSpan = DockSpanOn(m, left, right) && (withTray || (p.x >= left && p.x <= right));
+     if (!g_dockRevealed) {
+         if (inSpan && p.y >= m.bottom - 3 && !fullscreen) RevealDock(true);
+         return;
+     }
+-    bool nearDock = inSpan && p.y >= m.bottom - StripHeight(dpi);
++    int keep = StripHeight(dpi);
++    if (withTray) keep = std::max(keep, MulDiv((int)std::ceil(TrayRowSpan()) + 8, dpi, 96));
++    bool nearDock = inSpan && p.y >= m.bottom - keep;
+     if (nearDock || g_pointerOver || held || IsFlyout(WindowFromPoint(p), true) ||
+         IsFlyout(GetForegroundWindow(), false)) {
+         g_dockAwayTicks = 0;
+@@ -10228,7 +10399,10 @@
+         // Laid out first: this runs as a frame starts, before XAML lays out
+         // what's changed, so as an app opens or closes the buttons would be
+         // measured where they were, and the dock drawn a frame out of step.
+-        if (auto panel = p.panel.get()) Try([&] { panel.UpdateLayout(); }, L"Layout");
++        if (auto panel = p.panel.get()) {
++            Try([&] { panel.UpdateLayout(); }, L"Layout");
++            Try([&] { FitDockTray(p, panel); }, L"Tray in dock");
++        }
+         Try([&] { MeasurePlate(p); }, L"MeasurePlate");
+     }
+     EnsureStartIcons();
+@@ -10390,7 +10564,9 @@
+         if (!panel || p.hideY == hideY) continue;
+         SetTranslation(panel, 0, hideY);
+         p.hideY = hideY;
++        PlaceDockTray(p);
+     }
++    if (g_settings.tray == Show::WithDock) SlideTraysWithDock(eased);
+ 
+     // ---- 5. Liquid Glass follows the plate ----
+     FollowGlass();
+@@ -10419,6 +10595,7 @@
+     bool corner = false;        // set up for its hot corner
+     bool cornerHidden = false;  // slid out of view
+     int width = 0;              // in pixels, as last measured
++    float slidY = 0;            // moved down with the dock (WithDock)
+     SIZE island{};              // its taskbar's content, in pixels: to match it to its window
+     wux::FrameworkElement::SizeChanged_revoker sizeChanged;
+ };
+@@ -10469,7 +10646,10 @@
+ }
+ 
+ bool TrayShown() {
+-    return g_settings.tray == Show::Visible || (g_settings.tray == Show::HotCorner && g_trayRevealed);
++    return g_settings.tray == Show::Visible ||
++           (g_settings.tray == Show::HotCorner && g_trayRevealed) ||
++           ((g_settings.tray == Show::WithDock || g_settings.tray == Show::InDock) &&
++            !DockFullyHidden());
+ }
+ 
+ constexpr float kTrayPlateInsetX = 4;       // the background, in from the tray's items
+@@ -10538,8 +10718,24 @@
+     wuxh::ElementCompositionPreview::SetIsTranslationEnabled(el, false);
+ }
+ 
++// With WithDock, the tray goes down past the screen's edge, shadow included,
++// and comes back, along with the dock.
++void SlideTraysWithDock(float eased) {
++    if (!g_trayFrames) return;
++    float y = std::round((1 - eased) * ((float)TrayRowSpan() + 12));
++    for (auto& t : *g_trayFrames) {
++        auto el = t.element.get();
++        if (!el || t.slidY == y) continue;
++        if (Try([&] { SetTranslation(el, 0, y); }, L"Tray slide")) t.slidY = y;
++    }
++}
++
+ void ApplyTrayVisibility(wux::FrameworkElement const& el, TrayFrame& t) {
+     auto show = g_settings.tray;
++    if (t.slidY != 0 && (g_unloading || show != Show::WithDock)) {
++        SetTranslation(el, 0, 0);
++        t.slidY = 0;
++    }
+     auto hitTest = wux::UIElement::IsHitTestVisibleProperty();
+ 
+     // Hidden for good, it's given no width rather than collapsed: collapsed,
+@@ -10605,6 +10801,7 @@
+                     for (auto& t : *g_trayFrames) {
+                         if (!el || t.element.get() != el) continue;
+                         if (MeasureTrayFrame(el, t)) ScheduleOverWindows(false);  // the clip
++                        if (g_settings.tray == Show::InDock) MarkPlatesDirty();
+                         return;
+                     }
+                 }, L"Tray size");
+@@ -11436,6 +11633,54 @@
+     }
+ }
+ 
++bool FindTrayExtent(wuxc::Panel const& panel, TrayExtent& extent) {
++    if (!g_trayDecor) return false;
++    auto root = panel.XamlRoot();
++    auto origin = LayoutPosition(panel);
++    for (auto& t : *g_trayDecor) {
++        auto grid = t.grid.get();
++        auto frame = t.frame.get();
++        if (!grid || !frame || frame.XamlRoot() != root) continue;
++        constexpr float kMax = std::numeric_limits<float>::max();
++        float left = kMax, right = -kMax, top = kMax, bottom = -kMax;
++        for (auto const& child : grid.Children()) {
++            auto el = child.try_as<wux::FrameworkElement>();
++            if (!el || el == t.layer || el.Visibility() != Visibility::Visible ||
++                el.ActualWidth() <= 0 || el.ActualHeight() <= 0) {
++                continue;
++            }
++            auto at = LayoutPosition(el);
++            at.X -= origin.X;
++            at.Y -= origin.Y;
++            left = std::min(left, at.X);
++            right = std::max(right, at.X + (float)el.ActualWidth());
++            top = std::min(top, at.Y);
++            bottom = std::max(bottom, at.Y + (float)el.ActualHeight());
++        }
++        if (left >= right) continue;
++        extent = {frame, left, right - left, (top + bottom) / 2};
++        return true;
++    }
++    return false;
++}
++
++// Inside the dock, the tray's icons sit closer together.
++constexpr double kDockTrayIconWidth = 25;
++
++void TightenTrayIcons(wux::FrameworkElement const& row) {
++    if (g_settings.tray != Show::InDock || g_unloading) return;
++    ForEachDescendant(row, 12, [](wux::FrameworkElement const& el) {
++        auto type = winrt::get_class_name(el);
++        if (type == L"SystemTray.OmniButton") return false;
++        if (type != L"SystemTray.NotifyIconView" && type != L"SystemTray.IconView") return true;
++        if (el.MinWidth() > kDockTrayIconWidth) {
++            Track(el, wux::FrameworkElement::MinWidthProperty());
++            el.MinWidth(kDockTrayIconWidth);
++        }
++        return false;
++    });
++}
++
+ void ShapeTraySurface(TrayDecor& t) {
+     float w = t.surfaceRect.Width, h = t.surfaceRect.Height;
+     if (!t.surface.root || w <= 0 || h <= 0) return;
+@@ -11476,7 +11721,7 @@
+     wf::Rect rect{left + insetX - kTrayLeftExtra, row.Y + insetY,
+                   right - left - 2 * insetX + kTrayLeftExtra,
+                   (float)grid.ActualHeight() - 2 * insetY};
+-    if (left > right || rect.Width <= 0 || rect.Height <= 0) {
++    if (left > right || rect.Width <= 0 || rect.Height <= 0 || g_settings.tray == Show::InDock) {
+         if (root.Visibility() != Visibility::Collapsed) root.Visibility(Visibility::Collapsed);
+         return;
+     }
+@@ -11763,6 +12008,7 @@
+             if (child.Name() == L"SystemTrayFrameGrid") {
+                 FixTrayRow(child);
+                 Try([&] { AddTrayDecor(child); }, L"Tray background");
++                Try([&] { TightenTrayIcons(child); }, L"Tray icons");
+                 Try([&] { EnsureTrayHitAreas(child, el); }, L"Tray hit areas");
+             }
+             return false;
+@@ -12178,6 +12424,7 @@
+             t.sizeChanged.revoke();
+             auto el = t.element.get();
+             if (el && t.corner) Try([&] { ResetTraySlide(el); });
++            if (el && t.slidY != 0) Try([&] { SetTranslation(el, 0, 0); });
+         }
+     }
+     Try([] { RemoveTrayDecor(true); });
+@@ -13681,6 +13928,9 @@
+             want.push_back(rect);
+         });
+     }
++    std::sort(want.begin(), want.end(), [](RECT const& a, RECT const& b) {
++        return a.left != b.left ? a.left < b.left : a.top < b.top;
++    });
+     bool same = want.size() == g_appBars.size();
+     for (size_t i = 0; same && i < want.size(); i++) same = EqualRect(&want[i], &g_appBars[i].rect);
+     if (same) return;
