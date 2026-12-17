@@ -7330,35 +7330,89 @@ void RemovePlates() {
 // The dock slides down out of view; the taskbar window stays, so the hot
 // corners keep working. It comes back when the pointer reaches the bottom edge
 // below it, and slides away once the pointer and any menu it opened are gone.
-// Hybrid does this only while a window is maximized.
+// Hybrid does this only while a window is maximized. Each screen's dock does it
+// on its own: for a window maximized there, and the pointer at its bottom edge.
 
 constexpr float kDockSlideMs = 250;
 constexpr int kDockHideTicks = 6;  // polls, about half a second
 
-bool g_dockRevealed = false;
-float g_dockShown = 1;  // 0 hidden to 1 shown, animated
-int g_dockAwayTicks = 0;
-bool g_windowMaximized = false;  // for Hybrid
+struct DockScreen {
+    HWND taskbar = nullptr;
+    bool maximized = false;  // a window is, there: for Hybrid
+    bool revealed = false;
+    bool raised = false;     // put in front of the windows (see RaiseTaskbar)
+    float shown = 1;         // 0 hidden to 1 shown, animated
+    int awayTicks = 0;
+};
+std::list<DockScreen> g_screens;  // one per taskbar
 bool g_taskViewOpen = false;
 
 void ScheduleOverWindows(bool autoHide);
 bool IsFlyout(HWND hwnd, bool popups);
 int StripHeight(UINT dpi);
-
-bool DockHides() {
-    return g_settings.autoHide == AutoHide::On || g_taskViewOpen ||
-           (g_settings.autoHide == AutoHide::Hybrid && g_windowMaximized);
-}
-bool DockHidden() { return DockHides() && !g_dockRevealed; }
-bool DockFullyHidden() { return DockHidden() && g_dockShown <= 0; }
+bool IsTaskbarWindow(HWND w);
+HWND PlateWindow(Plate& p);
 double TrayRowSpan();
-void SlideTraysWithDock(float eased);
+void SlideTraysWithDock();
 
-void RevealDock(bool reveal) {
-    g_dockAwayTicks = 0;
-    if (reveal == g_dockRevealed) return;
-    g_dockRevealed = reveal;
-    if (!reveal) g_pointerOver = false;
+DockScreen& ScreenOf(HWND taskbar) {
+    for (auto& s : g_screens) {
+        if (s.taskbar == taskbar) return s;
+    }
+    auto& s = g_screens.emplace_back();
+    s.taskbar = taskbar;
+    if (g_settings.autoHide == AutoHide::On) s.shown = 0;  // starts hidden
+    return s;
+}
+
+void RefreshScreens() {
+    g_screens.remove_if([](DockScreen const& s) { return !IsTaskbarWindow(s.taskbar); });
+    ForEachTaskbarWindow([](HWND tb, bool) { ScreenOf(tb); });
+}
+
+bool DockHides(DockScreen const& s) {
+    return g_settings.autoHide == AutoHide::On || g_taskViewOpen ||
+           (g_settings.autoHide == AutoHide::Hybrid && s.maximized);
+}
+bool DockHidden(DockScreen const& s) { return DockHides(s) && !s.revealed; }
+bool DockFullyHidden(DockScreen const& s) { return DockHidden(s) && s.shown <= 0; }
+bool AllDocksFullyHidden() {
+    return !g_screens.empty() && std::all_of(g_screens.begin(), g_screens.end(), DockFullyHidden);
+}
+
+// The screen `p`'s dock is on. Null while that can't be told, as with screens
+// the same size until the pointer's been over it (see PlateWindow): it then
+// slides as the one that shows the most does, and its window's clip, which is
+// always its own screen's, hides it if it should be.
+DockScreen* PlateScreen(Plate& p) {
+    HWND tb = PlateWindow(p);
+    return tb ? &ScreenOf(tb) : nullptr;
+}
+bool PlateHidden(Plate& p) {
+    if (auto s = PlateScreen(p)) return DockHidden(*s);
+    return !g_screens.empty() && std::all_of(g_screens.begin(), g_screens.end(), DockHidden);
+}
+
+// How far out the dock of `s` is, eased, from 0 to 1.
+float DockSlide(DockScreen const* s) {
+    float shown = s || g_screens.empty() ? (s ? s->shown : 1) : 0;
+    if (!s) {
+        for (auto& other : g_screens) shown = std::max(shown, other.shown);
+    }
+    return shown * shown * (3 - 2 * shown);
+}
+
+// The screen whose dock the pointer's on.
+DockScreen* PointerScreen() {
+    Plate* p = g_pointerOver ? GetRowPlate(g_rowParent.get()) : nullptr;
+    return p ? PlateScreen(*p) : nullptr;
+}
+
+void RevealDock(DockScreen& s, bool reveal) {
+    s.awayTicks = 0;
+    if (reveal == s.revealed) return;
+    if (!reveal && PointerScreen() == &s) g_pointerOver = false;
+    s.revealed = reveal;
     ScheduleOverWindows(false);  // the window is clipped to what's shown
     StartFrames();
 }
@@ -7372,7 +7426,11 @@ bool DockSpanOn(RECT const& m, LONG& left, LONG& right) {
         auto content = root ? root.Content().try_as<wux::FrameworkElement>() : nullptr;
         if (!content || p.baseWidth <= 0) continue;
         double scale = root.RasterizationScale();
-        bool otherMonitor = std::fabs(content.ActualWidth() * scale - (m.right - m.left)) > 2;
+        HWND tb = PlateWindow(p);
+        bool otherMonitor =
+            tb ? MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST) !=
+                     MonitorFromRect(&m, MONITOR_DEFAULTTONEAREST)
+               : std::fabs(content.ActualWidth() * scale - (m.right - m.left)) > 2;
         if (otherMonitor && g_plates->size() > 1) continue;
         float x = panel.TransformToVisual(content).TransformPoint({0, 0}).X + p.baseLeft;
         LONG l = m.left + std::lround(x * scale);
@@ -7461,8 +7519,9 @@ bool IsAboveExplorer(HWND w) {
 // Also true for an administrator's window left with its title bar under the
 // dock, which can't be moved back up (see KeepTitleBarAboveDock): the dock
 // makes way for it instead.
-bool IsWindowMaximized() {
+void FindMaximized(std::vector<HWND>& taskbars) {
     struct Screen {
+        HWND taskbar;
         RECT rect;
         LONG dockTop;  // where the dock's strip starts
         LONG lowest;   // the lowest a window's top can be, its title bar above that
@@ -7475,13 +7534,13 @@ bool IsWindowMaximized() {
         if (GetMonitorInfo(monitor, &mi) &&
             SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) {
             LONG dockTop = mi.rcMonitor.bottom - StripHeight(dpiY);
-            screens.push_back({mi.rcMonitor, dockTop, dockTop - TitleBarHeight(dpiY)});
+            screens.push_back({tb, mi.rcMonitor, dockTop, dockTop - TitleBarHeight(dpiY)});
         }
     });
     struct Search {
-        std::vector<Screen>* screens;
-        bool found = false;
-    } search{&screens};
+        std::vector<Screen>& screens;  // still without one
+        std::vector<HWND>& found;
+    } search{screens, taskbars};
     EnumWindows(
         [](HWND w, LPARAM l) -> BOOL {
             auto& search = *(Search*)l;
@@ -7491,32 +7550,30 @@ bool IsWindowMaximized() {
                  !GetWindowRect(w, &r))) {
                 return TRUE;
             }
-            for (auto& s : *search.screens) {
+            std::erase_if(search.screens, [&](Screen const& s) {
                 bool wide = r.left <= s.rect.left + 1 && r.right >= s.rect.right - 1;
-                bool on = r.left < s.rect.right && r.right > s.rect.left;
+                // More than its edge, which can reach a little into the next screen.
+                bool on = r.left < s.rect.right - 16 && r.right > s.rect.left + 16;
                 bool covered = (wide || (on && IsSnapped(w))) && r.top < s.dockTop &&
                                r.bottom >= s.dockTop - 1;
                 bool stuck = on && r.top > s.lowest && r.top < s.rect.bottom &&
                              IsAboveExplorer(w);
-                if (covered || stuck) {
-                    search.found = true;
-                    return FALSE;
-                }
-            }
-            return TRUE;
+                if (covered || stuck) search.found.push_back(s.taskbar);
+                return covered || stuck;
+            });
+            return !search.screens.empty();
         },
         (LPARAM)&search);
-    return search.found;
 }
 
 // Windows already have the whole screen in Hybrid, so the dock just slides
 // away, unless the pointer's on it, when it waits until it's been gone for half
 // a second.
-void SetWindowMaximized(bool maximized) {
-    if (maximized == g_windowMaximized) return;
-    g_windowMaximized = maximized;
-    g_dockRevealed = maximized && g_pointerOver;
-    g_dockAwayTicks = 0;
+void SetWindowMaximized(DockScreen& s, bool maximized) {
+    if (maximized == s.maximized) return;
+    s.maximized = maximized;
+    s.revealed = maximized && PointerScreen() == &s;
+    s.awayTicks = 0;
     ScheduleOverWindows(false);  // the clip
     StartFrames();
 }
@@ -7530,7 +7587,13 @@ void ScheduleMaximizedCheck() {
 void CheckWindowMaximized() {
     g_maximizedCheckPending = false;
     if (!g_unloading && g_settings.autoHide == AutoHide::Hybrid) {
-        SetWindowMaximized(IsWindowMaximized());
+        RefreshScreens();
+        std::vector<HWND> maximized;
+        FindMaximized(maximized);
+        for (auto& s : g_screens) {
+            SetWindowMaximized(s, std::find(maximized.begin(), maximized.end(), s.taskbar) !=
+                                      maximized.end());
+        }
     }
 }
 
@@ -7568,7 +7631,7 @@ void WatchWindows(bool watch) {
 // down until its title bar is under it, where it can't be grabbed again. As on
 // a Mac, one dropped there moves back up until its title bar is just above the
 // dock. Windows doesn't let Explorer move an administrator's windows, so for
-// those the dock slides away instead (see IsWindowMaximized). With Auto-hide
+// those the dock slides away instead (see FindMaximized). With Auto-hide
 // Off, Windows stops title bars above the dock's strip itself; with On, the
 // dock's hidden.
 
@@ -7658,8 +7721,10 @@ void SetTaskViewOpen(HWND w) {
     if ((w != nullptr) == g_taskViewOpen) return;
     g_taskViewWindow = w;
     g_taskViewOpen = w != nullptr;
-    g_dockRevealed = false;
-    g_dockAwayTicks = 0;
+    for (auto& s : g_screens) {
+        s.revealed = false;
+        s.awayTicks = 0;
+    }
     ScheduleOverWindows(false);  // the clip
     StartFrames();
 }
@@ -7701,81 +7766,80 @@ void WatchTaskView(bool watch) {
 // covers all of it, as a maximized one does in Hybrid, mostly on the screens
 // other than the main one. The dock then came back behind that window. So it's
 // put in front while it's shown under the pointer, and goes back behind the
-// window once it has slid away, as Windows had it: docks come back on every
-// screen at once, and it's not to show over a video on another one.
+// window once it has slid away, as Windows had it.
 
 bool FullScreenAppOn(HMONITOR monitor, RECT const& m);
 
-std::vector<HWND> g_raisedTaskbars;
-
 bool IsTopmost(HWND w) { return GetWindowLongPtr(w, GWL_EXSTYLE) & WS_EX_TOPMOST; }
 
-void RaiseTaskbarOn(RECT const& m) {
-    HMONITOR monitor = MonitorFromRect(&m, MONITOR_DEFAULTTONEAREST);
-    ForEachTaskbarWindow([&](HWND tb, bool) {
-        if (IsTopmost(tb) || MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST) != monitor ||
-            FullScreenAppOn(monitor, m)) {
-            return;
-        }
-        SetWindowPos(tb, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        if (std::find(g_raisedTaskbars.begin(), g_raisedTaskbars.end(), tb) ==
-            g_raisedTaskbars.end()) {
-            g_raisedTaskbars.push_back(tb);
-        }
-    });
+void RaiseTaskbar(DockScreen& s, HMONITOR monitor, RECT const& m) {
+    if (IsTopmost(s.taskbar) || FullScreenAppOn(monitor, m)) return;
+    s.raised = SetWindowPos(s.taskbar, HWND_TOPMOST, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
-void LowerRaisedTaskbars() {
-    for (HWND tb : std::exchange(g_raisedTaskbars, {})) {
-        if (!IsWindow(tb) || !IsTopmost(tb)) continue;
-        struct Search {
-            HMONITOR monitor;
-            HWND front;
-        } search{MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST), nullptr};
-        EnumWindows(  // from front to back
-            [](HWND w, LPARAM l) -> BOOL {
-                auto& search = *(Search*)l;
-                if (IsTopmost(w) || !IsAppWindow(w) ||
-                    MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != search.monitor) {
-                    return TRUE;
-                }
-                search.front = w;
-                return FALSE;
-            },
-            (LPARAM)&search);
-        if (search.front) {
-            SetWindowPos(tb, search.front, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        }
+void LowerRaisedTaskbar(DockScreen& s) {
+    if (!std::exchange(s.raised, false) || !IsTopmost(s.taskbar)) return;
+    struct Search {
+        HMONITOR monitor;
+        HWND front;
+    } search{MonitorFromWindow(s.taskbar, MONITOR_DEFAULTTONEAREST), nullptr};
+    EnumWindows(  // from front to back
+        [](HWND w, LPARAM l) -> BOOL {
+            auto& search = *(Search*)l;
+            if (IsTopmost(w) || !IsAppWindow(w) ||
+                MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != search.monitor) {
+                return TRUE;
+            }
+            search.front = w;
+            return FALSE;
+        },
+        (LPARAM)&search);
+    if (search.front) {
+        SetWindowPos(s.taskbar, search.front, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 
 // ---- Polling ----
 
+// The pointer's at `p`, on the monitor whose bounds are `m`.
 void UpdateAutoHide(POINT p, RECT const& m, UINT dpi, bool held, bool fullscreen) {
-    if (!DockHides()) g_raisedTaskbars.clear();  // on top is where it belongs again
-    else if (DockFullyHidden()) LowerRaisedTaskbars();
-    if (!DockHides() || g_taskViewOpen) return;
-    LONG left = 0, right = 0;
+    HMONITOR pointerMonitor = MonitorFromRect(&m, MONITOR_DEFAULTTONEAREST);
     bool withTray = g_settings.tray == Show::WithDock;
-    bool inSpan = DockSpanOn(m, left, right) && (withTray || (p.x >= left && p.x <= right));
-    if (!g_dockRevealed) {
-        if (inSpan && p.y >= m.bottom - 3 && !fullscreen) {
-            RaiseTaskbarOn(m);
-            RevealDock(true);
+    for (auto& s : g_screens) {
+        if (!DockHides(s)) {
+            s.raised = false;  // on top is where it belongs again
+            continue;
         }
-        return;
-    }
-    int keep = StripHeight(dpi);
-    if (withTray) keep = std::max(keep, MulDiv((int)std::ceil(TrayRowSpan()) + 8, dpi, 96));
-    bool nearDock = inSpan && p.y >= m.bottom - keep;
-    if (nearDock) RaiseTaskbarOn(m);  // Windows can lower it again, or it's another screen's
-    if (nearDock || g_pointerOver || held || IsFlyout(WindowFromPoint(p), true) ||
-        IsFlyout(GetForegroundWindow(), false)) {
-        g_dockAwayTicks = 0;
-    } else if (++g_dockAwayTicks >= kDockHideTicks) {
-        RevealDock(false);
+        if (DockFullyHidden(s)) LowerRaisedTaskbar(s);
+        if (g_taskViewOpen) continue;
+        HMONITOR monitor = MonitorFromWindow(s.taskbar, MONITOR_DEFAULTTONEAREST);
+        LONG left = 0, right = 0;
+        bool inSpan = monitor == pointerMonitor && DockSpanOn(m, left, right) &&
+                      (withTray || (p.x >= left && p.x <= right));
+        if (!s.revealed) {
+            if (inSpan && p.y >= m.bottom - 3 && !fullscreen) {
+                RaiseTaskbar(s, monitor, m);
+                RevealDock(s, true);
+            }
+            continue;
+        }
+        int keep = StripHeight(dpi);
+        if (withTray) keep = std::max(keep, MulDiv((int)std::ceil(TrayRowSpan()) + 8, dpi, 96));
+        bool nearDock = inSpan && p.y >= m.bottom - keep;
+        if (nearDock) RaiseTaskbar(s, monitor, m);  // Windows can lower it again
+        // A menu keeps the dock of its own screen.
+        auto flyout = [&](HWND w, bool popups) {
+            return w && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == monitor &&
+                   IsFlyout(w, popups);
+        };
+        if (nearDock || held || PointerScreen() == &s || flyout(WindowFromPoint(p), true) ||
+            flyout(GetForegroundWindow(), false)) {
+            s.awayTicks = 0;
+        } else if (++s.awayTicks >= kDockHideTicks) {
+            RevealDock(s, false);
+        }
     }
 }
 
@@ -8849,7 +8913,7 @@ float LabelTipY(Plate const& p, float height) {
 void UpdateLabel(Plate* p) {
     RowItem const* hovered = nullptr;
     float x = 0;
-    if (p && g_pointerOver && !g_dragging && !g_labelSuppressed && !DockHidden()) {
+    if (p && g_pointerOver && !g_dragging && !g_labelSuppressed && !PlateHidden(*p)) {
         for (auto& item : g_row) {
             float at = item.center + item.shift;
             if (std::fabs(g_pointerX - at) > item.width * item.scale / 2) continue;
@@ -9867,7 +9931,7 @@ HWND PlateWindow(Plate& p) {
 // The pointer's over `p`: it's in the taskbar on the pointer's screen.
 void NoteGlassWindow(Plate& p) {
     POINT cursor;
-    if (!g_glassActive || !GetCursorPos(&cursor)) return;
+    if (!GetCursorPos(&cursor)) return;
     if (HWND tb = TaskbarOnMonitor(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))) {
         p.glass.window = tb;
     }
@@ -10451,6 +10515,7 @@ void MarkPlatesDirty() {
 // Finds new buttons, adds missing plates and re-measures them. Not done in the
 // hooks, as the taskbar doesn't like its tree changing while it updates.
 void RefreshPlates() {
+    RefreshScreens();
     Try(ScanTaskbars, L"ScanTaskbars");
     for (auto& b : *g_buttons) {
         if (auto el = b.element.get()) Try([&] { EnsurePlate(el); }, L"EnsurePlate");
@@ -10610,24 +10675,26 @@ void OnFrame() {
     if (StepLaunchBounces()) settled = false;
 
     // ---- 4. Auto-hide: the whole panel slides down ----
-    float shownTarget = DockHidden() ? 0.0f : 1.0f;
-    if (g_dockShown != shownTarget) {
-        bool wasHidden = DockFullyHidden();
+    for (auto& s : g_screens) {
+        float target = DockHidden(s) ? 0.0f : 1.0f;
+        if (s.shown == target) continue;
+        bool wasHidden = DockFullyHidden(s);
         float step = dt * 1000 / kDockSlideMs;
-        g_dockShown = std::clamp(g_dockShown + (shownTarget > g_dockShown ? step : -step), 0.0f, 1.0f);
-        if (DockFullyHidden() != wasHidden) ScheduleOverWindows(false);
-        if (g_dockShown != shownTarget) settled = false;
+        s.shown = std::clamp(s.shown + (target > s.shown ? step : -step), 0.0f, 1.0f);
+        if (DockFullyHidden(s) != wasHidden) ScheduleOverWindows(false);
+        if (s.shown != target) settled = false;
     }
-    float eased = g_dockShown * g_dockShown * (3 - 2 * g_dockShown);
-    float hideY = std::round((1 - eased) * (g_size.bottomGap + g_size.dockHeight + 2));
     for (auto& p : *g_plates) {
         auto panel = p.panel.get();
-        if (!panel || p.hideY == hideY) continue;
+        if (!panel) continue;
+        float hideY = std::round((1 - DockSlide(PlateScreen(p))) *
+                                 (g_size.bottomGap + g_size.dockHeight + 2));
+        if (p.hideY == hideY) continue;
         SetTranslation(panel, 0, hideY);
         p.hideY = hideY;
         PlaceDockTray(p);
     }
-    if (g_settings.tray == Show::WithDock) SlideTraysWithDock(eased);
+    if (g_settings.tray == Show::WithDock) SlideTraysWithDock();
 
     // ---- 5. Liquid Glass follows the plate ----
     FollowGlass();
@@ -10706,11 +10773,12 @@ int TrayWidthFor(int width, int height) {
     return matched ? matched : WidestTray();
 }
 
-bool TrayShown() {
+// On the screen `s`, or on any without it.
+bool TrayShown(DockScreen const* s = nullptr) {
     return g_settings.tray == Show::Visible ||
            (g_settings.tray == Show::HotCorner && g_trayRevealed) ||
            ((g_settings.tray == Show::WithDock || g_settings.tray == Show::InDock) &&
-            !DockFullyHidden());
+            !(s ? DockFullyHidden(*s) : AllDocksFullyHidden()));
 }
 
 constexpr float kTrayPlateInsetX = 4;       // the background, in from the tray's items
@@ -10781,12 +10849,17 @@ void ResetTraySlide(wux::FrameworkElement const& el) {
 
 // With WithDock, the tray goes down past the screen's edge, shadow included,
 // and comes back, along with the dock.
-void SlideTraysWithDock(float eased) {
+HWND TrayWindow(wux::XamlRoot const& root);  // defined with the glass
+
+void SlideTraysWithDock() {
     if (!g_trayFrames) return;
-    float y = std::round((1 - eased) * ((float)TrayRowSpan() + 12));
     for (auto& t : *g_trayFrames) {
         auto el = t.element.get();
-        if (!el || t.slidY == y) continue;
+        if (!el) continue;
+        HWND tb = TrayWindow(el.XamlRoot());
+        float y = std::round((1 - DockSlide(tb ? &ScreenOf(tb) : nullptr)) *
+                             ((float)TrayRowSpan() + 12));
+        if (t.slidY == y) continue;
         if (Try([&] { SetTranslation(el, 0, y); }, L"Tray slide")) t.slidY = y;
     }
 }
@@ -10938,9 +11011,14 @@ void UpdatePolling() {
         g_trayRevealed = false;
         ApplyTrayFrames();
     }
-    if (!autoHide) g_dockRevealed = false;  // starts hidden when turned on
+    RefreshScreens();
+    if (!autoHide) {
+        for (auto& s : g_screens) s.revealed = false;  // starts hidden when turned on
+    }
     bool hybrid = s.autoHide == AutoHide::Hybrid && !g_unloading;
-    if (!hybrid) g_windowMaximized = false;
+    if (!hybrid) {
+        for (auto& s : g_screens) s.maximized = false;
+    }
     WatchWindows(hybrid);
     if (hybrid) ScheduleMaximizedCheck();  // as things are now, at the new dock size
     WatchWindowDrops(hybrid);
@@ -12229,7 +12307,7 @@ void UpdateGlass() {
     SetGlassTimer(kGlassTickMs);
 }
 
-bool DocksShown() { return g_plates && !DockFullyHidden(); }
+bool DocksShown() { return g_plates && !AllDocksFullyHidden(); }
 bool TraysShown() { return g_trayDecor && g_settings.trayMatchDock && TrayShown(); }
 
 // The captures looked after, and the glass drawn again wherever it moved or
@@ -12369,8 +12447,9 @@ void OnDockPointer(Plate* plate, F pointIn) {
                    (point.Y >= plate->top || (g_pointerOver && g_rowParent.get() == row));
         }
     }
-    if (DockHidden()) {
-        if (inSpan) RevealDock(true);  // back over it as it slides away
+    if (plate && PlateHidden(*plate)) {
+        auto s = PlateScreen(*plate);
+        if (inSpan && s) RevealDock(*s, true);  // back over it as it slides away
         return;
     }
     if (!over) {
@@ -13893,7 +13972,7 @@ int StripHeight(UINT dpi) {
 constexpr UINT kIconsMovingMs = 800;
 ULONGLONG g_iconsMovingUntil = 0;
 
-bool IconsMoving() { return GetTickCount64() < g_iconsMovingUntil && !DockHidden(); }
+bool IconsMoving() { return GetTickCount64() < g_iconsMovingUntil; }
 
 void NoteIconsMoving() {
     HWND w = g_modWindow;
@@ -13905,12 +13984,15 @@ void NoteIconsMoving() {
 // No region (null) shows the whole window.
 HRGN TaskbarRegion(HWND tb) {
     RECT window;
-    bool rising = g_dockExpanded || IconsMoving() || (LaunchBouncing() && !DockHidden());
+    DockScreen& s = ScreenOf(tb);
+    bool hidden = DockFullyHidden(s);
+    bool rising = (g_dockExpanded && !hidden) ||
+                  ((IconsMoving() || LaunchBouncing()) && !DockHidden(s));
     if (!KeepTaskbarShown() || rising || !GetWindowRect(tb, &window)) return nullptr;
     int width = window.right - window.left, height = window.bottom - window.top;
     UINT dpi = GetDpiForWindow(tb);
-    bool trayShown = TrayShown() && !g_taskViewOpen;
-    HRGN region = DockFullyHidden()
+    bool trayShown = TrayShown(&s) && !g_taskViewOpen;
+    HRGN region = hidden
                       ? CreateRectRgn(0, 0, 0, 0)
                       : CreateRectRgn(0, std::max(0, height - StripHeight(dpi)), width, height);
     if (!trayShown) return region;
@@ -14033,6 +14115,11 @@ LRESULT CALLBACK ModWindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (wParam == ABN_POSCHANGED) ScheduleOverWindows(false);
             return 0;
         case WM_DISPLAYCHANGE:
+            // Each dock's screen, looked for again.
+            if (!g_unloading) {
+                for (auto& p : *g_plates) p.glass.window = nullptr;
+                MarkPlatesDirty();
+            }
             ScheduleOverWindows(false);
             ScheduleMaximizedCheck();
             break;
@@ -15597,7 +15684,6 @@ BOOL Wh_ModInit() {
                                    &MapWindowPoints_Original);
     WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Original);
     Menus::HookExplorer();
-    g_dockShown = g_settings.autoHide == AutoHide::On ? 0 : 1;  // starts hidden
     return TRUE;
 }
 

@@ -21,6 +21,8 @@ Le correctif ajoute deux valeurs au réglage *Hot Corners > bottomRight* :
 
 Il corrige aussi le retour du dock derrière une fenêtre agrandie, surtout sur l'écran secondaire : Windows retire à cette barre son statut « toujours au premier plan », et le mod le lui rend tant que le dock est affiché.
 
+Enfin, chaque écran cache et affiche son dock indépendamment des autres, alors que le mod d'origine les fait bouger tous ensemble.
+
 Le détail des changements est dans [mod/26h2-tray-in-dock.patch](mod/26h2-tray-in-dock.patch).
 
 ## Installation
@@ -64,7 +66,7 @@ Ils se changent dans Windhawk, dans l'onglet *Settings* du mod. Les plus utiles 
 ## À savoir
 
 - **Mises à jour :** n'installe pas celles que Windhawk propose pour ce mod, elles remplaceraient le correctif. Pour le remettre, relance `install.ps1`.
-- **Plusieurs écrans :** une fenêtre agrandie sur un écran cache le dock sur tous.
+- **Plusieurs écrans :** chaque écran a son propre dock. Une fenêtre agrandie ne cache que celui de son écran, et la souris ne fait revenir que celui de l'écran où elle se trouve. Avec deux écrans de même taille, l'animation peut être décalée tant que la souris n'est pas passée sur chaque dock.
 - **Vrai plein écran :** le dock ne revient pas devant un jeu ou une vidéo en plein écran (touche F11, par exemple), sauf si une autre fenêtre est active.
 - **Jeux avec anti-triche :** non testés. En cas de souci, ajoute le dossier du jeu aux exclusions de Windhawk.
 
